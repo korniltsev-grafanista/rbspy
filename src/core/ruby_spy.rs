@@ -6,7 +6,7 @@ use spytools::ProcessInfo;
 use crate::core::process::{Pid, Process, ProcessRetry};
 use crate::core::types::{MemoryCopyError, StackScannerCache, StackTrace};
 
-use super::address_finder::RubyVM;
+use super::address_finder::{RubyVM, VmSearch};
 
 pub struct RubySpy {
     process: Process,
@@ -17,6 +17,15 @@ pub struct RubySpy {
 
 impl RubySpy {
     pub fn new(pid: Pid, force_version: Option<String>, on_cpu_only: bool) -> Result<Self> {
+        Self::attach(pid, force_version, on_cpu_only, &mut VmSearch::default())
+    }
+
+    fn attach(
+        pid: Pid,
+        force_version: Option<String>,
+        on_cpu_only: bool,
+        search: &mut VmSearch,
+    ) -> Result<Self> {
         #[cfg(all(windows, target_arch = "x86_64"))]
         if is_wow64_process(pid).context("check wow64 process")? {
             return Err(format_err!(
@@ -32,6 +41,7 @@ impl RubySpy {
             &process,
             &process_info,
             force_version,
+            search,
         )
         .context("get ruby VM state")?;
 
@@ -57,10 +67,11 @@ impl RubySpy {
         force_version: Option<String>,
         on_cpu_only: bool,
     ) -> Result<Self, Error> {
+        let mut search = VmSearch::default();
         let mut retries = 0;
         let mut last_live_err: Option<Error> = None;
         loop {
-            let err = match Self::new(pid, force_version.clone(), on_cpu_only) {
+            let err = match Self::attach(pid, force_version.clone(), on_cpu_only, &mut search) {
                 Ok(mut process) => {
                     // verify that we can load a stack trace before returning success
                     match process.get_stack_trace(false) {
@@ -82,7 +93,7 @@ impl RubySpy {
 
             // If we failed, retry a couple times before returning the last error
             retries += 1;
-            if retries >= max_retries {
+            if retries >= max_retries || search.exhausted() {
                 return Err(err);
             }
             info!(
