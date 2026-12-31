@@ -611,7 +611,8 @@ macro_rules! get_execution_context_from_vm(
 
         /// True if `addr` points at a thread of the VM that is running an execution context
         fn is_running_thread<T: ProcessMemory>(addr: usize, vm_addr: usize, source: &T) -> bool {
-            if addr == 0 {
+            // An arbitrary word from a candidate VM can be usize::MAX.
+            if addr == 0 || addr.checked_add(std::mem::size_of::<rb_thread_struct>()).is_none() {
                 return false;
             }
             match source.copy_struct::<usize>(addr + std::mem::offset_of!(rb_thread_struct, vm)) {

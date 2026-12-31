@@ -65,6 +65,9 @@ pub fn inspect_ruby_process(
     let ruby_version = crate::core::supported_ruby_versions::get(&version.to_string())?;
     let ruby_vm_address = match process_info.get_symbol(&ruby_current_vm_symbol(&version)) {
         Some(addr) => *addr as usize,
+        #[cfg(target_os = "linux")]
+        None if version.major >= 3 => find_vm_slot(process_info, process, &ruby_version)
+            .context("Missing ruby_current_vm_ptr and no Ruby VM could be validated in memory. Try an unstripped Ruby build.")?,
         None => return Err(anyhow::format_err!("Couldn't find Ruby VM address")),
     };
     let current_thread_address =
@@ -88,6 +91,50 @@ pub fn inspect_ruby_process(
         ruby_vm_addr_location: ruby_vm_address,
         global_symbols_addr_location: global_symbols_address,
     })
+}
+
+// On Linux a stripped libruby may export ruby_version but hide ruby_current_vm_ptr.
+// spytools can report .tbss instead of .bss (both are SHT_NOBITS), so use the
+// writable mapping of the Ruby image and its adjacent anonymous BSS extension.
+#[cfg(target_os = "linux")]
+fn find_vm_slot(info: &ProcessInfo, process: &Process, ruby: &RubyVersion) -> Option<usize> {
+    let image = info.library.as_ref().or(info.binary.as_ref())?;
+    let maps = &info.maps;
+    let path = maps
+        .iter()
+        .find(|m| (m.start()..m.start() + m.size()).contains(&(image.addr as usize)))?
+        .filename()?;
+    let mut bss_start = None;
+    for map in maps {
+        let extension = map.filename().is_none() && bss_start == Some(map.start());
+        if !map.is_write() || !map.is_read() || !(extension || map.filename() == Some(path)) {
+            continue;
+        }
+        bss_start = (!extension).then_some(map.start() + map.size());
+        // Bound reads even if the kernel merged adjacent anonymous mappings.
+        let Ok(bytes) = process.copy(map.start(), map.size().min(1024 * 1024)) else {
+            continue;
+        };
+        let word = std::mem::size_of::<usize>();
+        for (index, chunk) in bytes.chunks_exact(word).enumerate() {
+            let vm = usize::from_ne_bytes(chunk.try_into().unwrap());
+            if vm == 0
+                || vm % word != 0
+                || !maps
+                    .iter()
+                    .any(|m| m.is_write() && (m.start()..m.start() + m.size()).contains(&vm))
+            {
+                continue;
+            }
+            // Ruby 3+ checks the thread's VM back-pointer, execution context
+            // and stack bounds. Keep the slot address, not the VM it points to.
+            let slot = map.start() + index * word;
+            if get_current_thread_address(info, process, ruby, slot).is_ok() {
+                return Some(slot);
+            }
+        }
+    }
+    None
 }
 
 fn get_current_thread_address(
@@ -252,4 +299,22 @@ fn ruby_execution_context_symbol(version: &Version) -> String {
     } else {
         "ruby_current_thread".to_string()
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn discovers_vm_without_current_vm_symbol() {
+    use crate::core::{process::tests::RubyScript, ruby_spy::RubySpy};
+
+    let child = RubyScript::new("./ci/ruby-programs/infinite_spin.rb");
+    // Wait until Ruby has initialized, even on a stripped distribution.
+    RubySpy::retry_new(child.id(), 100, None, false).unwrap();
+    let mut info = ProcessInfo::new::<spytools::process::RubyProcessType>(&child).unwrap();
+    for image in info.binary.iter_mut().chain(info.library.iter_mut()) {
+        image.symbols.remove("ruby_current_vm_ptr");
+    }
+    let vm = inspect_ruby_process(&child, &info, None).unwrap();
+    assert_ne!(vm.current_thread_addr_location, 0);
+    info.maps.clear();
+    assert!(inspect_ruby_process(&child, &info, None).is_err());
 }
